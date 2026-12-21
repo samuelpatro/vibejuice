@@ -259,6 +259,21 @@ private func acct(_ p: Provider, _ email: String, used: Double? = nil, active: B
         if case .ok(let w) = rotatedHealthy.status { #expect(w.count == 1) } else { Issue.record("healthy meters should stay visible") }
         #expect(rotatedHealthy.updatedAt == nil)
     }
+
+    @Test func secondaryMetadataEndpointsAreThrottledOrSkippedWhenUnsupported() {
+        var grok = acct(.grok, "g@x.y", active: true)
+        #expect(Store.shouldFetchGrokPlan(grok, force: false, now: now))
+        grok.planCheckedAt = now.addingTimeInterval(-3600)
+        #expect(!Store.shouldFetchGrokPlan(grok, force: false, now: now))
+        #expect(Store.shouldFetchGrokPlan(grok, force: true, now: now))
+        #expect(Store.shouldFetchGrokPlan(grok, force: false, now: now.addingTimeInterval(24 * 3600)))
+
+        var codex = acct(.codex, "c@x.y", active: true)
+        #expect(Store.shouldFetchCodexManualResets(codex, force: false))
+        codex.manualResetsUnsupported = true
+        #expect(!Store.shouldFetchCodexManualResets(codex, force: false))
+        #expect(Store.shouldFetchCodexManualResets(codex, force: true))
+    }
 }
 
 @Suite struct WindowLengthTests {

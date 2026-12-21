@@ -4,6 +4,8 @@ struct UsageResult {
     var windows: [QuotaWindow]
     var plan: String?
     var manualResets: Int?
+    var manualResetsUnsupported: Bool = false
+    var planChecked: Bool = false
 }
 
 enum UsageError: Error, CustomStringConvertible {
@@ -139,7 +141,7 @@ enum UsageClient {
         return req
     }
 
-    static func codex(_ creds: CodexCredentials) async throws -> UsageResult {
+    static func codex(_ creds: CodexCredentials, fetchManualResets: Bool = true) async throws -> UsageResult {
         let (data, resp) = try await session.data(for: codexRequest("wham/usage", creds))
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 || code == 403 { throw UsageError.unauthorized }
@@ -148,7 +150,13 @@ enum UsageClient {
         DebugLog.shape("codex-usage", root)
         var result = parseCodex(root, fallbackPlan: creds.planLabel)
         guard !result.windows.isEmpty else { throw UsageError.badPayload }
-        if result.manualResets == nil { result.manualResets = try? await codexManualResets(creds) }
+        if result.manualResets == nil, fetchManualResets {
+            switch await codexManualResets(creds) {
+            case .count(let n): result.manualResets = n
+            case .unsupported: result.manualResetsUnsupported = true
+            case .failed: break
+            }
+        }
         return result
     }
 
@@ -198,24 +206,39 @@ enum UsageClient {
         return UsageResult(windows: windows, plan: plan, manualResets: resets)
     }
 
+    enum ManualResetLookup: Equatable, Sendable {
+        case count(Int?)
+        case unsupported
+        case failed
+    }
+
+    /// Maps a non-2xx status from `wham/rate-limit-reset-credits`. 403/404/410 mean the endpoint
+    /// is not available for this account, so automatic passes stop probing it.
+    static func classifyManualResetStatus(_ code: Int) -> ManualResetLookup? {
+        if code == 403 || code == 404 || code == 410 { return .unsupported }
+        if !(200..<300).contains(code) { return .failed }
+        return nil
+    }
+
     /// Codex exposes a small number of manual rate-limit resets per period.
     /// The payload shape isn't documented, so read it leniently.
-    static func codexManualResets(_ creds: CodexCredentials) async throws -> Int? {
-        let (data, resp) = try await session.data(for: codexRequest("wham/rate-limit-reset-credits", creds))
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+    static func codexManualResets(_ creds: CodexCredentials) async -> ManualResetLookup {
+        guard let (data, resp) = try? await session.data(for: codexRequest("wham/rate-limit-reset-credits", creds)),
+              let http = resp as? HTTPURLResponse else { return .failed }
+        if let outcome = classifyManualResetStatus(http.statusCode) { return outcome }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return .count(nil) }
         DebugLog.shape("codex-reset-credits", root)
         for key in ["available_count", "available", "remaining", "count"] {
-            if let n = root[key] as? Int { return n }
-            if let n = root[key] as? Double { return Int(n) }
+            if let n = root[key] as? Int { return .count(n) }
+            if let n = root[key] as? Double { return .count(Int(n)) }
         }
         if let nested = root["credits"] as? [String: Any] {
             for key in ["available", "remaining", "balance"] {
-                if let n = nested[key] as? Int { return n }
-                if let n = nested[key] as? Double { return Int(n) }
+                if let n = nested[key] as? Int { return .count(n) }
+                if let n = nested[key] as? Double { return .count(Int(n)) }
             }
         }
-        return nil
+        return .count(nil)
     }
 
     // MARK: Grok
@@ -236,7 +259,7 @@ enum UsageClient {
         return req
     }
 
-    static func grok(_ creds: GrokCredentials) async throws -> UsageResult {
+    static func grok(_ creds: GrokCredentials, fetchPlan: Bool = true) async throws -> UsageResult {
         let (data, resp) = try await session.data(for: grokRequest("billing?format=credits", creds))
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 || code == 403 { throw UsageError.unauthorized }
@@ -245,7 +268,10 @@ enum UsageClient {
         DebugLog.shape("grok-billing", root)
         var result = parseGrok(root)
         guard !result.windows.isEmpty else { throw UsageError.badPayload }
-        result.plan = (try? await grokTier(creds)) ?? nil
+        if fetchPlan, case .found(let tier) = await grokTier(creds) {
+            result.plan = tier
+            result.planChecked = true
+        }
         return result
     }
 
@@ -269,13 +295,18 @@ enum UsageClient {
         return UsageResult(windows: [window], plan: nil, manualResets: nil)
     }
 
+    enum PlanLookup: Equatable, Sendable {
+        case found(String?)
+        case failed
+    }
+
     /// Live subscription tier, only present with `include=subscription`.
-    static func grokTier(_ creds: GrokCredentials) async throws -> String? {
-        let (data, resp) = try await session.data(for: grokRequest("user?include=subscription", creds))
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+    static func grokTier(_ creds: GrokCredentials) async -> PlanLookup {
+        guard let (data, resp) = try? await session.data(for: grokRequest("user?include=subscription", creds)),
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return .failed }
         DebugLog.shape("grok-user", root)
-        return (root["subscriptionTier"] as? String).flatMap(grokTierLabel)
+        return .found((root["subscriptionTier"] as? String).flatMap(grokTierLabel))
     }
 
     /// Backend tier names ("XPremium", "SuperGrokHeavy") as the CLI displays them.

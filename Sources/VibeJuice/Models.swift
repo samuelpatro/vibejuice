@@ -121,6 +121,10 @@ struct Account: Identifiable {
     var plan: String?
     var status: AccountStatus = .loading
     var manualResets: Int?
+    /// Codex `wham/rate-limit-reset-credits` returned 403/404/410; skip probing it automatically.
+    var manualResetsUnsupported = false
+    /// When the provider's secondary plan endpoint (Grok `/user`) was last checked.
+    var planCheckedAt: Date?
     var renewsAt: Date?
     var updatedAt: Date?
     /// Rate limited by the usage endpoint: automatic passes leave the account alone until then.

@@ -36,6 +36,9 @@ final class Store {
     /// Nobody is spending an inactive account's quota from this Mac, so every half hour will do.
     /// Just under 30 minutes, so the sixth 5-minute pass catches it rather than the seventh.
     nonisolated static let inactiveRefreshAge: TimeInterval = 29 * 60
+    /// Grok's subscription tier rarely changes; fetching it daily (and on manual refresh) cuts
+    /// automatic Grok requests in half.
+    nonisolated static let planRefreshAge: TimeInterval = 24 * 3600
 
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var updateTimer: Timer?
@@ -118,6 +121,8 @@ final class Store {
                 a.rateLimitStrikes = 0
                 a.errorBackoffUntil = nil
                 a.errorStrikes = 0
+                a.manualResetsUnsupported = false
+                a.planCheckedAt = nil
             }
             if let label = Logins.planLabel(entry.provider, entry.payload) { a.plan = label }
             if entry.provider == .codex { a.renewsAt = CodexCredentials(payload: entry.payload)?.renewsAt }
@@ -189,6 +194,18 @@ final class Store {
         min(300 * pow(2, Double(max(0, strikes - 1))), 3600)
     }
 
+    /// Whether a refresh should call Grok's secondary `/user?include=subscription` endpoint.
+    nonisolated static func shouldFetchGrokPlan(_ account: Account, force: Bool, now: Date = Date()) -> Bool {
+        if force { return true }
+        guard let checked = account.planCheckedAt else { return true }
+        return now.timeIntervalSince(checked) >= planRefreshAge
+    }
+
+    /// Whether a refresh should probe Codex's secondary `wham/rate-limit-reset-credits` endpoint.
+    nonisolated static func shouldFetchCodexManualResets(_ account: Account, force: Bool) -> Bool {
+        force || !account.manualResetsUnsupported
+    }
+
     /// Posts the notifications that are due and records them so each goes out once.
     private func sendAlerts() {
         let defaults = UserDefaults.standard
@@ -220,18 +237,33 @@ final class Store {
             guard let creds = CodexCredentials(payload: account.payload) else { update(id) { $0.status = .signedOut }; return }
             // Codex can't be renewed from here; an expired access token needs no request to know.
             if let exp = creds.expiresAt, exp < Date() { update(id) { $0.status = .expired }; return }
-            do { result = .success(try await UsageClient.codex(creds)) } catch { result = .failure(error) }
+            let fetchResets = Store.shouldFetchCodexManualResets(account, force: force)
+            do { result = .success(try await UsageClient.codex(creds, fetchManualResets: fetchResets)) } catch { result = .failure(error) }
         case .grok:
             guard let creds = GrokCredentials(payload: account.payload) else { update(id) { $0.status = .signedOut }; return }
             if let exp = creds.expiresAt, exp < Date() { update(id) { $0.status = .expired }; return }
-            do { result = .success(try await UsageClient.grok(creds)) } catch { result = .failure(error) }
+            let fetchPlan = Store.shouldFetchGrokPlan(account, force: force)
+            do { result = .success(try await UsageClient.grok(creds, fetchPlan: fetchPlan)) } catch { result = .failure(error) }
         }
         update(id) { a in
             switch result {
             case .success(let r):
                 a.status = .ok(r.windows)
-                if let p = r.plan { a.plan = p }
-                a.manualResets = r.manualResets
+                if r.planChecked {
+                    a.plan = r.plan
+                    a.planCheckedAt = Date()
+                } else if let p = r.plan {
+                    a.plan = p
+                }
+                if r.manualResetsUnsupported {
+                    a.manualResetsUnsupported = true
+                    a.manualResets = nil
+                } else if let resets = r.manualResets {
+                    a.manualResets = resets
+                    a.manualResetsUnsupported = false
+                } else if !a.manualResetsUnsupported {
+                    a.manualResets = nil
+                }
                 a.updatedAt = Date()
                 a.rateLimitedUntil = nil
                 a.rateLimitStrikes = 0
@@ -412,7 +444,7 @@ final class Store {
         do {
             try await UsageClient.codexConsumeReset(creds)
             show("Reset requested for \(account.displayName).")
-            await refresh(account.id)
+            await refresh(account.id, force: true)
         } catch {
             show("Reset failed: \(error.localizedDescription)")
         }
