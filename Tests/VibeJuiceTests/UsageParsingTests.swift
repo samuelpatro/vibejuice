@@ -129,6 +129,15 @@ private func json(_ text: String) -> [String: Any] {
     @Test func emptyWhenNoWindows() {
         #expect(UsageClient.parseCodex(json("{\"plan_type\": \"pro\"}"), fallbackPlan: nil, now: now).windows.isEmpty)
     }
+
+    @Test func manualResetStatusClassifiesUnsupportedVsTransientFailure() {
+        #expect(UsageClient.classifyManualResetStatus(200) == nil)
+        #expect(UsageClient.classifyManualResetStatus(403) == .unsupported)
+        #expect(UsageClient.classifyManualResetStatus(404) == .unsupported)
+        #expect(UsageClient.classifyManualResetStatus(410) == .unsupported)
+        #expect(UsageClient.classifyManualResetStatus(429) == .failed)
+        #expect(UsageClient.classifyManualResetStatus(500) == .failed)
+    }
 }
 
 @Suite struct GrokParsingTests {
