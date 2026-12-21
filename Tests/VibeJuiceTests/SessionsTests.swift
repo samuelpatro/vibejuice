@@ -18,6 +18,45 @@ import Testing
         #expect(Sessions.appName(fromCommandPath: "-/bin/zsh") == nil)
         #expect(Sessions.appName(fromCommandPath: "/usr/bin/login") == nil)
     }
+
+    @Test func parsesProcessTableFiltersHelpersAndFindsHostApp() {
+        let ps = """
+          100     1 /Applications/Ghostty.app/Contents/MacOS/ghostty
+          101   100 /bin/zsh
+          102   101 /opt/homebrew/bin/codex
+          103   102 /opt/homebrew/bin/codex
+          200     1 /Applications/Visual Studio Code.app/Contents/MacOS/Electron
+          201   200 /opt/homebrew/bin/codex
+          bad line
+        """
+        let table = Sessions.parseProcessTable(ps)
+        #expect(table.count == 6)
+        #expect(table[200]?.command == "/Applications/Visual Studio Code.app/Contents/MacOS/Electron")
+        #expect(Sessions.topLevelPids([102, 103, 201], in: table) == [102, 201])
+        #expect(Sessions.hostApp(of: 102, in: table) == "Ghostty")
+        #expect(Sessions.hostApp(of: 201, in: table) == "Visual Studio Code")
+        #expect(Sessions.hostApp(of: 999, in: table) == nil)
+    }
+
+    @Test func hostAppStopsOnSelfParentCycle() {
+        let table = [Int32(50): Sessions.ProcessEntry(pid: 50, ppid: 50, command: "/bin/zsh")]
+        #expect(Sessions.hostApp(of: 50, in: table) == nil)
+    }
+
+    @Test func parsesBatchedLsofCwds() {
+        let out = """
+        p102
+        fcwd
+        n/Users/sam/my project
+        p201
+        fcwd
+        n/Users/sam/other
+        p300
+        fcwd
+        """
+        let cwds = Sessions.parseLsofCwds(out)
+        #expect(cwds == [102: "/Users/sam/my project", 201: "/Users/sam/other"])
+    }
 }
 
 @Suite struct TerminalTests {

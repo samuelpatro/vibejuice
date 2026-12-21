@@ -3,34 +3,81 @@ import Foundation
 /// Running CLI sessions and how to reopen them. Everything here shells out (pgrep, ps, lsof,
 /// terminal launchers), so callers run it off the main actor; the parsing helpers are pure.
 enum Sessions {
+    struct ProcessEntry: Equatable, Sendable {
+        let pid: Int32
+        let ppid: Int32
+        let command: String
+    }
+
     /// Top-level CLI processes for a provider with their working directories and host terminal.
+    /// Uses one `ps` snapshot and one batched `lsof` instead of spawning both per process and ancestor.
     static func running(for provider: Provider) -> [RunningSession] {
         let pids = shell("/usr/bin/pgrep", ["-x", provider.binary]).split(separator: "\n").compactMap { Int32($0) }
-        // The CLIs spawn helper processes with the same name; keep only the top-level ones.
-        let pidSet = Set(pids)
-        let tops = pids.filter { pid in
-            let ppid = Int32(shell("/bin/ps", ["-o", "ppid=", "-p", "\(pid)"]).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-            return !pidSet.contains(ppid)
-        }
+        guard !pids.isEmpty else { return [] }
+        let table = parseProcessTable(shell("/bin/ps", ["-ax", "-o", "pid=,ppid=,comm="]))
+        let tops = topLevelPids(pids, in: table)
+        guard !tops.isEmpty else { return [] }
+        let pidList = tops.map(String.init).joined(separator: ",")
+        let cwds = parseLsofCwds(shell("/usr/sbin/lsof", ["-a", "-p", pidList, "-d", "cwd", "-Fn"]))
+        let home = NSHomeDirectory()
         return tops.map { pid in
-            let out = shell("/usr/sbin/lsof", ["-a", "-p", "\(pid)", "-d", "cwd", "-Fn"])
-            let cwd = out.split(separator: "\n").first { $0.hasPrefix("n") }.map { String($0.dropFirst()) } ?? NSHomeDirectory()
-            return RunningSession(pid: pid, cwd: cwd, terminal: hostApp(of: pid))
+            RunningSession(pid: pid, cwd: cwds[pid] ?? home, terminal: hostApp(of: pid, in: table))
         }
     }
 
-    /// Walks up the parent chain until an app bundle shows up (…/cmux.app/Contents/MacOS/cmux)
-    /// and returns its name, so a restarted session reopens in the terminal it came from.
-    static func hostApp(of pid: Int32) -> String? {
+    /// Parses `ps -ax -o pid=,ppid=,comm=` output into a pid-keyed process table.
+    static func parseProcessTable(_ output: String) -> [Int32: ProcessEntry] {
+        var table: [Int32: ProcessEntry] = [:]
+        for line in output.split(whereSeparator: \.isNewline) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            guard let firstGap = t.firstIndex(where: \.isWhitespace),
+                  let pid = Int32(t[..<firstGap]) else { continue }
+            let rest = t[firstGap...].drop(while: \.isWhitespace)
+            guard let secondGap = rest.firstIndex(where: \.isWhitespace),
+                  let ppid = Int32(rest[..<secondGap]) else { continue }
+            let command = String(rest[secondGap...].drop(while: \.isWhitespace))
+            guard !command.isEmpty else { continue }
+            table[pid] = ProcessEntry(pid: pid, ppid: ppid, command: command)
+        }
+        return table
+    }
+
+    /// Keeps only PIDs whose parent is not also in `pids` (the CLIs spawn helper processes with
+    /// the same name).
+    static func topLevelPids(_ pids: [Int32], in table: [Int32: ProcessEntry]) -> [Int32] {
+        let pidSet = Set(pids)
+        return pids.filter { pid in
+            let ppid = table[pid]?.ppid ?? 0
+            return !pidSet.contains(ppid)
+        }
+    }
+
+    /// Walks up the parent chain in a `ps` snapshot until an app bundle shows up
+    /// (…/cmux.app/Contents/MacOS/cmux) and returns its name, so a restarted session reopens in
+    /// the terminal it came from.
+    static func hostApp(of pid: Int32, in table: [Int32: ProcessEntry]) -> String? {
         var current = pid
         for _ in 0..<12 {
-            let line = shell("/bin/ps", ["-o", "ppid=,comm=", "-p", "\(current)"])
-            guard let (parent, command) = parseParent(line) else { return nil }
-            if let app = appName(fromCommandPath: command) { return app }
-            guard parent > 1 else { return nil }
-            current = parent
+            guard let row = table[current] else { return nil }
+            if let app = appName(fromCommandPath: row.command) { return app }
+            guard row.ppid > 1, row.ppid != current else { return nil }
+            current = row.ppid
         }
         return nil
+    }
+
+    /// Parses batched `lsof -a -p pid1,pid2 -d cwd -Fn` output (`p<pid>`, `fcwd`, `n<path>`).
+    static func parseLsofCwds(_ output: String) -> [Int32: String] {
+        var cwds: [Int32: String] = [:]
+        var currentPid: Int32?
+        for line in output.split(whereSeparator: \.isNewline) {
+            if line.hasPrefix("p"), let pid = Int32(line.dropFirst()) {
+                currentPid = pid
+            } else if line.hasPrefix("n"), let pid = currentPid, cwds[pid] == nil {
+                cwds[pid] = String(line.dropFirst())
+            }
+        }
+        return cwds
     }
 
     /// One `ps -o ppid=,comm=` line: leading padded ppid, then the command path.
