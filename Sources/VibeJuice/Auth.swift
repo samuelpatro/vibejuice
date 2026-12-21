@@ -237,13 +237,22 @@ enum ClaudeMain {
     static let service = "Claude Code-credentials"
     static let configFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude.json")
 
+    private struct FileStamp: Equatable, Sendable {
+        let modified: Date
+        let size: UInt64
+    }
+    private struct CachedAccount: Sendable {
+        let stamp: FileStamp
+        let email: String?
+        let accountJSON: Data?
+    }
+    private static let accountCache = Mutex<[String: CachedAccount]>([:])
+
     static func read() -> MainLogin? {
-        guard let data = Keychain.read(service: service, account: NSUserName()),
+        guard let data = Keychain.readCached(service: service, account: NSUserName()),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let oauth = root["claudeAiOauth"] as? [String: Any] else { return nil }
-        let config = readConfig()
-        let account = config["oauthAccount"] as? [String: Any] ?? [:]
-        guard let email = account["emailAddress"] as? String, !email.isEmpty else { return nil }
+        guard let (email, account) = readOAuthAccount(from: configFile) else { return nil }
         let payload = try? JSONSerialization.data(withJSONObject: ["claudeAiOauth": oauth, "oauthAccount": account])
         guard let payload else { return nil }
         return MainLogin(email: email, payload: payload)
@@ -255,16 +264,46 @@ enum ClaudeMain {
               let oauth = root["claudeAiOauth"] else { throw AuthError.badPayload }
         let item = try JSONSerialization.data(withJSONObject: ["claudeAiOauth": oauth])
         try Keychain.write(service: service, account: NSUserName(), value: String(decoding: item, as: UTF8.self))
-        var config = readConfig()
+        var config = readConfig(from: configFile)
         if let account = root["oauthAccount"] as? [String: Any], !account.isEmpty {
             config["oauthAccount"] = account
         }
         let data = try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys])
+        defer { accountCache.withLock { $0[configFile.path] = nil } }
         try data.write(to: configFile, options: .atomic)
     }
 
-    private static func readConfig() -> [String: Any] {
-        guard let data = try? Data(contentsOf: configFile),
+    /// Reads `oauthAccount` from `file`, reusing the cached snippet while modification date and
+    /// file size are unchanged so a multi-megabyte `~/.claude.json` is not re-parsed every pass.
+    static func readOAuthAccount(from file: URL, fm: FileManager = .default) -> (email: String, account: [String: Any])? {
+        let path = file.path
+        guard let stamp = fileStamp(at: path, fm: fm) else {
+            accountCache.withLock { $0[path] = nil }
+            return nil
+        }
+        if let hit = accountCache.withLock({ $0[path] }), hit.stamp == stamp {
+            guard let email = hit.email, let json = hit.accountJSON,
+                  let dict = try? JSONSerialization.jsonObject(with: json) as? [String: Any] else { return nil }
+            return (email, dict)
+        }
+        let config = readConfig(from: file)
+        let account = config["oauthAccount"] as? [String: Any] ?? [:]
+        let email = (account["emailAddress"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let accountJSON = email != nil ? (try? JSONSerialization.data(withJSONObject: account)) : nil
+        accountCache.withLock { $0[path] = CachedAccount(stamp: stamp, email: email, accountJSON: accountJSON) }
+        guard let email else { return nil }
+        return (email, account)
+    }
+
+    private static func fileStamp(at path: String, fm: FileManager) -> FileStamp? {
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let modified = attrs[.modificationDate] as? Date,
+              let size = (attrs[.size] as? NSNumber)?.uint64Value else { return nil }
+        return FileStamp(modified: modified, size: size)
+    }
+
+    private static func readConfig(from file: URL) -> [String: Any] {
+        guard let data = try? Data(contentsOf: file),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
         return root
     }
@@ -315,8 +354,8 @@ enum CodexMain {
         let data: Data?
         switch storeMode {
         case .file: data = try? Data(contentsOf: authFile)
-        case .keyring: data = Keychain.read(service: keychainService, account: keychainAccount)
-        case .auto: data = Keychain.read(service: keychainService, account: keychainAccount) ?? (try? Data(contentsOf: authFile))
+        case .keyring: data = Keychain.readCached(service: keychainService, account: keychainAccount)
+        case .auto: data = Keychain.readCached(service: keychainService, account: keychainAccount) ?? (try? Data(contentsOf: authFile))
         case .ephemeral: data = nil
         }
         guard let data, let creds = CodexCredentials(payload: data), let email = creds.email else { return nil }
@@ -403,13 +442,20 @@ enum Vault {
         return (x as AnyObject).isEqual(y)
     }
 
+    private static let legacyChecked = Mutex(false)
+
     /// Lists vault item names by attributes only (no data, so no permission dialog) and merges
-    /// them into the index. Items still stored under the app's previous name are moved over.
-    /// Returns each current item's modification date, for the payload cache.
-    static func syncIndexWithKeychain() -> [String: Date] {
+    /// them into the index. Items still stored under the app's previous name are moved over once
+    /// per launch. Returns the merged index and each current item's modification date.
+    static func syncIndexWithKeychain() -> (names: [String], modified: [String: Date]) {
         var names: [String] = []
         var modified: [String: Date] = [:]
-        for svc in [service, legacyService] {
+        let checkLegacy = legacyChecked.withLock { checked -> Bool in
+            if checked { return false }
+            checked = true
+            return true
+        }
+        for svc in (checkLegacy ? [service, legacyService] : [service]) {
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: svc,
@@ -436,14 +482,15 @@ enum Vault {
             }
             names += found
         }
-        writeIndex(readIndex() + names)
-        return modified
+        let existing = readIndex()
+        let merged = Array(Set(existing + names)).sorted()
+        if merged != existing { writeIndex(merged) }
+        return (merged, modified)
     }
 
     /// Account names live in a small index file; the credential blobs live in the Keychain.
     static func list() -> [(Provider, String, Data)] {
-        let modified = syncIndexWithKeychain()
-        let names = readIndex()
+        let (names, modified) = syncIndexWithKeychain()
         var reads = 0
         let out: [(Provider, String, Data)] = names.compactMap { acct in
             guard let sep = acct.firstIndex(of: ":"),
@@ -492,6 +539,76 @@ enum Vault {
 /// tool, so the tool is on the item's access list and reads never show the permission dialog,
 /// even after Claude Code rewrites the item on a token refresh.
 enum Keychain {
+    private struct CacheKey: Hashable, Sendable {
+        let service: String
+        let account: String
+    }
+    private struct CachedItem: Sendable {
+        let modified: Date
+        let data: Data
+    }
+    private static let cache = Mutex<[CacheKey: CachedItem]>([:])
+
+    enum LookupResult: Equatable, Sendable {
+        case missing
+        case modified(Date)
+        case unknown
+    }
+
+    /// Reads an item's modification date by attributes only (no secret data, so no permission
+    /// dialog and no `/usr/bin/security` subprocess).
+    static func lookupModificationDate(service: String, account: String) -> LookupResult {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return .missing }
+        guard status == errSecSuccess,
+              let attrs = result as? [String: Any],
+              let date = attrs[kSecAttrModificationDate as String] as? Date else { return .unknown }
+        return .modified(date)
+    }
+
+    /// Reads a Keychain item, returning the cached bytes while its modification date has not
+    /// moved and returning `nil` immediately when absent — zero `/usr/bin/security` spawns on
+    /// unchanged reloads.
+    static func readCached(service: String, account: String) -> Data? {
+        readCached(service: service, account: account, lookup: lookupModificationDate, fetch: read)
+    }
+
+    static func readCached(
+        service: String,
+        account: String,
+        lookup: (String, String) -> LookupResult,
+        fetch: (String, String) -> Data?
+    ) -> Data? {
+        let key = CacheKey(service: service, account: account)
+        switch lookup(service, account) {
+        case .missing:
+            cache.withLock { $0[key] = nil }
+            return nil
+        case .modified(let date):
+            if let hit = cache.withLock({ $0[key] }), hit.modified == date {
+                return hit.data
+            }
+            let data = fetch(service, account)
+            cache.withLock { $0[key] = data.map { CachedItem(modified: date, data: $0) } }
+            return data
+        case .unknown:
+            cache.withLock { $0[key] = nil }
+            return fetch(service, account)
+        }
+    }
+
+    static func invalidateCache(service: String, account: String) {
+        cache.withLock { $0[CacheKey(service: service, account: account)] = nil }
+    }
+
     static func read(service: String, account: String) -> Data? {
         let r = run(["find-generic-password", "-a", account, "-s", service, "-w"])
         Log.line("keychain.read \(service) status=\(r.status) bytes=\(r.stdout.count)")
@@ -513,6 +630,7 @@ enum Keychain {
     /// user could read it. Payloads too long for one interactive line (Codex carries JWTs) fall
     /// back to argv, the exposure being that user's own processes for a few milliseconds.
     static func write(service: String, account: String, value: String) throws {
+        defer { invalidateCache(service: service, account: account) }
         let exists = run(["find-generic-password", "-a", account, "-s", service]).status == 0
         let flat = singleLine(value)
         var line = "add-generic-password \(exists ? "-U " : "")-a \(quoted(account)) -s \(quoted(service)) -w \(quoted(flat))"
@@ -544,6 +662,7 @@ enum Keychain {
 
     @discardableResult
     static func delete(service: String, account: String) -> Bool {
+        defer { invalidateCache(service: service, account: account) }
         let r = run(["delete-generic-password", "-a", account, "-s", service])
         Log.line("keychain.delete \(service) status=\(r.status)")
         return r.status == 0

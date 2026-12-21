@@ -294,3 +294,78 @@ private func jwt(_ claims: [String: Any]) -> String {
         #expect(!Vault.same(Data("abc".utf8), Data("abd".utf8)))
     }
 }
+
+@Suite struct MainLoginCacheTests {
+    @Test func keychainReadCachedSkipsFetchWhenUnchangedOrMissing() {
+        let svc = "test-svc-\(UUID().uuidString)"
+        let acct = "user"
+        let t1 = Date(timeIntervalSince1970: 1_800_000_000)
+        let t2 = Date(timeIntervalSince1970: 1_800_000_060)
+        var fetches = 0
+        var state: Keychain.LookupResult = .modified(t1)
+        var payload = Data("{\"v\":1}".utf8)
+
+        let fetch: (String, String) -> Data? = { _, _ in
+            fetches += 1
+            return payload
+        }
+
+        // First read fetches and populates the cache.
+        #expect(Keychain.readCached(service: svc, account: acct, lookup: { _, _ in state }, fetch: fetch) == payload)
+        #expect(fetches == 1)
+
+        // Same modification date reuses cached payload without calling fetch.
+        #expect(Keychain.readCached(service: svc, account: acct, lookup: { _, _ in state }, fetch: fetch) == payload)
+        #expect(fetches == 1)
+
+        // Moving modification date triggers a fresh read.
+        state = .modified(t2)
+        payload = Data("{\"v\":2}".utf8)
+        #expect(Keychain.readCached(service: svc, account: acct, lookup: { _, _ in state }, fetch: fetch) == payload)
+        #expect(fetches == 2)
+
+        // Explicit invalidation forces a fresh read even with the same modification date.
+        Keychain.invalidateCache(service: svc, account: acct)
+        #expect(Keychain.readCached(service: svc, account: acct, lookup: { _, _ in state }, fetch: fetch) == payload)
+        #expect(fetches == 3)
+
+        // Missing item returns nil without calling fetch and clears cache.
+        state = .missing
+        #expect(Keychain.readCached(service: svc, account: acct, lookup: { _, _ in state }, fetch: fetch) == nil)
+        #expect(fetches == 3)
+
+        // Unknown lookup status falls back to fetch directly.
+        state = .unknown
+        #expect(Keychain.readCached(service: svc, account: acct, lookup: { _, _ in state }, fetch: fetch) == payload)
+        #expect(fetches == 4)
+    }
+
+    @Test func claudeConfigOAuthAccountTracksFileChanges() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("vibejuice-claude-cfg-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let file = dir.appendingPathComponent(".claude.json")
+
+        #expect(ClaudeMain.readOAuthAccount(from: file) == nil)
+
+        try Data("{\"oauthAccount\":{\"emailAddress\":\"a@example.com\",\"planDisplayName\":\"Pro\"}}".utf8).write(to: file)
+        let first = try #require(ClaudeMain.readOAuthAccount(from: file))
+        #expect(first.email == "a@example.com")
+        #expect(first.account["planDisplayName"] as? String == "Pro")
+
+        // Cached read returns the same result.
+        let cached = try #require(ClaudeMain.readOAuthAccount(from: file))
+        #expect(cached.email == "a@example.com")
+
+        // Updating the file invalidates the cache.
+        try Data("{\"oauthAccount\":{\"emailAddress\":\"updated@example.com\",\"planDisplayName\":\"Ultra\"}}".utf8).write(to: file)
+        let updated = try #require(ClaudeMain.readOAuthAccount(from: file))
+        #expect(updated.email == "updated@example.com")
+        #expect(updated.account["planDisplayName"] as? String == "Ultra")
+
+        // Removing the file clears the cache and returns nil.
+        try fm.removeItem(at: file)
+        #expect(ClaudeMain.readOAuthAccount(from: file) == nil)
+    }
+}
