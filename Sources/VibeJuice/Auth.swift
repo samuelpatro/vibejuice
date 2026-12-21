@@ -725,9 +725,14 @@ enum Log {
         queue.async {
             prepare()
             if let h = try? FileHandle(forWritingTo: file) {
-                let size = h.seekToEndOfFile() + UInt64(data.count)
-                h.write(data); try? h.close()
-                if size > rotateBytes, rotate(file, over: rotateBytes) { CrashLog.reopen() }
+                let writtenSize: UInt64?
+                if let end = try? h.seekToEnd(), (try? h.write(contentsOf: data)) != nil {
+                    writtenSize = end + UInt64(data.count)
+                } else {
+                    writtenSize = nil
+                }
+                try? h.close()
+                if let size = writtenSize, size > rotateBytes, rotate(file, over: rotateBytes) { CrashLog.reopen() }
             } else { try? data.write(to: file) }
         }
     }

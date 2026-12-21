@@ -165,18 +165,33 @@ enum CrashLog {
     // Written at install and after a log rotation, read only inside the signal handler.
     nonisolated(unsafe) private static var fd: Int32 = -1
     nonisolated(unsafe) private static let frames = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: 64)
+    // Pre-allocated header buffer ("CRASH signal " + up to 11 digits + "\n") so the signal
+    // handler never calls malloc or Swift string/array allocators.
+    nonisolated(unsafe) static let msgBuf: UnsafeMutablePointer<UInt8> = {
+        let p = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+        let prefix: StaticString = "CRASH signal "
+        prefix.withUTF8Buffer { src in
+            for i in 0..<src.count { p[i] = src[i] }
+        }
+        return p
+    }()
+    private static let prefixLen = 13
 
     static func install() {
         // An oversized log from the last run is rotated first, so the crash trace lands in the new one.
         Log.prepare()
+        // Force static buffer initialization up front so dispatch_once/malloc never run in a signal handler.
+        _ = frames
+        _ = msgBuf
         fd = open(Log.file.path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
         for sig in [SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGTRAP, SIGFPE] {
             signal(sig) { s in
-                if CrashLog.fd >= 0 {
-                    var msg: [UInt8] = Array("CRASH signal ".utf8) + Array(String(s).utf8) + [10]
-                    _ = msg.withUnsafeMutableBytes { write(CrashLog.fd, $0.baseAddress, $0.count) }
+                let out = CrashLog.fd
+                if out >= 0 {
+                    let len = CrashLog.formatSignal(s, into: CrashLog.msgBuf)
+                    _ = write(out, CrashLog.msgBuf, len)
                     let n = backtrace(CrashLog.frames, 64)
-                    backtrace_symbols_fd(CrashLog.frames, n, CrashLog.fd)
+                    backtrace_symbols_fd(CrashLog.frames, n, out)
                 }
                 signal(s, SIG_DFL)
                 raise(s)
@@ -184,11 +199,40 @@ enum CrashLog {
         }
     }
 
+    /// Formats `<sig>\n` right after `"CRASH signal "` with zero heap allocations.
+    static func formatSignal(_ s: Int32, into buf: UnsafeMutablePointer<UInt8>) -> Int {
+        var pos = prefixLen
+        var v = s < 0 ? 0 : Int(s)
+        if v == 0 {
+            buf[pos] = 48 // '0'
+            pos += 1
+        } else {
+            let start = pos
+            while v > 0 && pos < 30 {
+                buf[pos] = UInt8(48 + (v % 10))
+                v /= 10
+                pos += 1
+            }
+            var lo = start, hi = pos - 1
+            while lo < hi {
+                let tmp = buf[lo]
+                buf[lo] = buf[hi]
+                buf[hi] = tmp
+                lo += 1
+                hi -= 1
+            }
+        }
+        buf[pos] = 10 // '\n'
+        return pos + 1
+    }
+
     /// Follows `Log` to the fresh file after a rotation; the old descriptor points at app.log.1.
     static func reopen() {
         guard fd >= 0 else { return }
+        let newFd = open(Log.file.path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+        guard newFd >= 0 else { return }
         let old = fd
-        fd = open(Log.file.path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+        fd = newFd
         close(old)
     }
 }

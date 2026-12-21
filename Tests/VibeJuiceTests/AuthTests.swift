@@ -255,6 +255,16 @@ private func jwt(_ claims: [String: Any]) -> String {
         #expect(!fm.fileExists(atPath: log.path))
         #expect(try Data(contentsOf: old) == Data("twelve bytes".utf8))
     }
+
+    @Test func crashLogFormatsSignalWithoutAllocations() {
+        let len = CrashLog.formatSignal(11, into: CrashLog.msgBuf)
+        let text = String(decoding: UnsafeBufferPointer(start: CrashLog.msgBuf, count: len), as: UTF8.self)
+        #expect(text == "CRASH signal 11\n")
+
+        let zeroLen = CrashLog.formatSignal(0, into: CrashLog.msgBuf)
+        let zeroText = String(decoding: UnsafeBufferPointer(start: CrashLog.msgBuf, count: zeroLen), as: UTF8.self)
+        #expect(zeroText == "CRASH signal 0\n")
+    }
 }
 
 @Suite struct VaultSnapshotTests {
