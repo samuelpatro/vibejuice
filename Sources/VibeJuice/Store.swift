@@ -15,7 +15,10 @@ final class Store {
     /// Sessions that were running when the login changed; they keep the old account until restarted.
     var pendingRestart: PendingRestart?
     var autoSwitch: Bool = UserDefaults.standard.bool(forKey: "autoSwitch") {
-        didSet { UserDefaults.standard.set(autoSwitch, forKey: "autoSwitch"); if autoSwitch { autoSwitchIfNeeded() } }
+        didSet {
+            UserDefaults.standard.set(autoSwitch, forKey: "autoSwitch")
+            if autoSwitch { Task { await autoSwitchIfNeeded() } }
+        }
     }
     /// Shows the smallest active headroom as text next to the menu bar glass.
     var showPercent: Bool = UserDefaults.standard.bool(forKey: "showPercent") {
@@ -184,7 +187,7 @@ final class Store {
             }
             lastRefresh = Date()
             Log.line("refresh done")
-            if autoSwitch { autoSwitchIfNeeded() }
+            if autoSwitch { await autoSwitchIfNeeded() }
             sendAlerts()
             force = pendingPass ?? false
         } while pendingPass != nil
@@ -404,24 +407,33 @@ final class Store {
 
     // MARK: Switching
 
+    @ObservationIgnored private var switching: Set<Provider> = []
+
     /// Same effect as running /login and picking this account: the main login changes and
     /// every new `claude` / `codex` uses it. Claude Code sessions pick it up live; Codex and
     /// Grok sessions keep theirs until restarted, so those get a restart offer.
     func activate(_ account: Account) {
         guard !account.isActive else { return }
-        Task {
-            do { try await Logins.activate(account.provider, payload: account.payload) }
-            catch { show("Switch failed: \(error)"); return }
-            await rescan()
-            let provider = account.provider
-            let running = provider.adoptsLoginLive ? [] : await Task.detached { Sessions.running(for: provider) }.value
-            pendingRestart = running.isEmpty ? nil : PendingRestart(provider: provider, account: account.displayName, sessions: running)
-            let tail = provider.adoptsLoginLive
-                ? " Running sessions switch on their next request."
-                : running.isEmpty ? "" : " \(running.count) running session\(running.count == 1 ? "" : "s") still use the old account."
-            show("\(provider.tool) is now signed in as \(account.displayName).\(tail)")
-            await refreshAll()
-        }
+        Task { _ = await performActivate(account) }
+    }
+
+    @discardableResult
+    private func performActivate(_ account: Account) async -> Bool {
+        guard !account.isActive, !switching.contains(account.provider) else { return false }
+        switching.insert(account.provider)
+        defer { switching.remove(account.provider) }
+        do { try await Logins.activate(account.provider, payload: account.payload) }
+        catch { show("Switch failed: \(error)"); return false }
+        await rescan()
+        let provider = account.provider
+        let running = provider.adoptsLoginLive ? [] : await Task.detached { Sessions.running(for: provider) }.value
+        pendingRestart = running.isEmpty ? nil : PendingRestart(provider: provider, account: account.displayName, sessions: running)
+        let tail = provider.adoptsLoginLive
+            ? " Running sessions switch on their next request."
+            : running.isEmpty ? "" : " \(running.count) running session\(running.count == 1 ? "" : "s") still use the old account."
+        show("\(provider.tool) is now signed in as \(account.displayName).\(tail)")
+        await refreshAll()
+        return true
     }
 
     func dismissRestart() {
@@ -441,10 +453,10 @@ final class Store {
     }
 
     /// When the active account is spent, move to the account with the most headroom.
-    func autoSwitchIfNeeded() {
+    func autoSwitchIfNeeded() async {
         for p in Provider.allCases {
             guard let (current, best) = AutoSwitch.move(among: accounts(for: p)) else { continue }
-            activate(best)
+            guard await performActivate(best) else { continue }
             Notifier.post(title: "\(p.tool) switched account",
                           body: "\(current.displayName) hit its limit. Signed in as \(best.displayName)."
                                 + (p.adoptsLoginLive ? "" : " Restart open sessions to pick it up."))
@@ -460,7 +472,8 @@ final class Store {
         Task {
             do { try await Logins.forget(account.provider, email: account.email) }
             catch {
-                accounts.append(account); undoable = nil
+                if !accounts.contains(where: { $0.id == account.id }) { accounts.append(account) }
+                undoable = nil
                 show("Couldn't forget \(account.displayName): \(error.localizedDescription)")
             }
         }
@@ -468,7 +481,7 @@ final class Store {
 
     func undoForget() {
         guard let account = undoable else { return }
-        accounts.append(account)
+        if !accounts.contains(where: { $0.id == account.id }) { accounts.append(account) }
         show("Restored \(account.displayName).")
         Task {
             do { try await Logins.restore(account.provider, email: account.email, payload: account.payload) }
