@@ -236,10 +236,13 @@ private func acct(_ p: Provider, _ email: String, used: Double? = nil, active: B
 
         // Same payload preserves existing state.
         let same = Store.mergeAccount(existing: existing, entry: Logins.Entry(provider: .claude, email: "a@b.c", payload: oldPayload), isActive: true)
-        if case .signedOut = same.status {} else { Issue.record("unchanged payload should keep status") }
+        #expect(same.status == .signedOut)
         #expect(same.rateLimitedUntil == existing.rateLimitedUntil)
         #expect(same.errorBackoffUntil == existing.errorBackoffUntil)
         #expect(same.isActive)
+        // Unchanged isActive + payload produces an equal Account so rescan skips @Observable writes.
+        let unchanged = Store.mergeAccount(existing: existing, entry: Logins.Entry(provider: .claude, email: "a@b.c", payload: oldPayload), isActive: false)
+        #expect(unchanged == existing)
 
         // New payload clears stale failure/backoff state and refreshes plan.
         let rotated = Store.mergeAccount(existing: existing, entry: Logins.Entry(provider: .claude, email: "a@b.c", payload: newPayload), isActive: true)

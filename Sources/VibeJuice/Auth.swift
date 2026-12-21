@@ -42,6 +42,15 @@ struct ClaudeCredentials {
     }
 }
 
+private enum ISO8601 {
+    private static let fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let plain = Date.ISO8601FormatStyle()
+
+    static func parse(_ s: String) -> Date? {
+        (try? fractional.parse(s)) ?? (try? plain.parse(s))
+    }
+}
+
 struct CodexCredentials {
     let accessToken: String
     let accountId: String?
@@ -65,8 +74,7 @@ struct CodexCredentials {
             let auth = claims["https://api.openai.com/auth"] as? [String: Any]
             plan = auth?["chatgpt_plan_type"] as? String
             if let s = auth?["chatgpt_subscription_active_until"] as? String {
-                let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-                until = f.date(from: s) ?? ISO8601DateFormatter().date(from: s)
+                until = ISO8601.parse(s)
             }
         }
         email = mail
@@ -107,10 +115,7 @@ struct GrokCredentials {
         userId = entry["user_id"] as? String
         email = entry["email"] as? String
         name = entry["first_name"] as? String
-        if let s = entry["expires_at"] as? String {
-            let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            expiresAt = f.date(from: s) ?? ISO8601DateFormatter().date(from: s)
-        } else { expiresAt = nil }
+        expiresAt = (entry["expires_at"] as? String).flatMap(ISO8601.parse)
     }
 }
 
