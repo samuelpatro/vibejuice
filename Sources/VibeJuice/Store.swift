@@ -43,6 +43,9 @@ final class Store {
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var updateTimer: Timer?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
+    @ObservationIgnored private var reloadTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingReloadForce: Bool?
+    @ObservationIgnored private var wakeTask: Task<Void, Never>?
 
     init() {
         TokenRefresh.sweep()
@@ -53,13 +56,24 @@ final class Store {
         // Neither needs to fire on the dot; tolerance lets macOS batch the wakeup with others.
         timer?.tolerance = 30
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.reload() }
+            Task { @MainActor in self?.scheduleWakeReload() }
         }
         Task { await checkForUpdate() }
         updateTimer = Timer.scheduledTimer(withTimeInterval: 86400, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.checkForUpdate() }
         }
         updateTimer?.tolerance = 3600
+    }
+
+    /// Waits briefly after wake so Wi-Fi can associate before fetching usage, avoiding spurious
+    /// offline errors and letting an overdue timer pass settle first.
+    private func scheduleWakeReload() {
+        wakeTask?.cancel()
+        wakeTask = Task {
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            reload()
+        }
     }
 
     func accounts(for provider: Provider) -> [Account] {
@@ -83,11 +97,25 @@ final class Store {
     // MARK: Load
 
     /// Captures whatever is signed in right now into the vault, lists the vault, then refreshes
-    /// usage. Safe to call at any time; overlapping calls are harmless. Automatic reloads
-    /// (launch, timer, wake) fetch only the accounts that are `due`; a user's click (`force`)
-    /// always fetches everything.
+    /// usage. Overlapping calls are coalesced into one follow-up pass so simultaneous timer/wake
+    /// triggers never run duplicate rescans. Automatic reloads (launch, timer, wake) fetch only
+    /// the accounts that are `due`; a user's click (`force`) always fetches everything.
     func reload(force: Bool = false) {
-        Task { await rescan(); await refreshAll(force: force) }
+        if reloadTask != nil {
+            pendingReloadForce = (pendingReloadForce ?? false) || force
+            return
+        }
+        reloadTask = Task {
+            var currentForce = force
+            while true {
+                pendingReloadForce = nil
+                await rescan()
+                await refreshAll(force: currentForce)
+                guard let nextForce = pendingReloadForce else { break }
+                currentForce = nextForce
+            }
+            reloadTask = nil
+        }
     }
 
     /// Reads the logins off the main actor and rebuilds `accounts`, keeping known usage.
@@ -100,8 +128,8 @@ final class Store {
             let isActive = scan.active[entry.provider] == entry.email.lowercased()
             next.append(Store.mergeAccount(existing: existing, entry: entry, isActive: isActive))
         }
-        accounts = next
-        installed = scan.installed
+        if accounts != next { accounts = next }
+        if installed != scan.installed { installed = scan.installed }
         Log.line("reload done accounts=\(next.count) active=\(scan.active.count) installed=\(scan.installed.map(\.rawValue).sorted())")
     }
 
@@ -139,12 +167,16 @@ final class Store {
         // A call during a running pass is not dropped: it is folded into one more pass afterwards,
         // so a click during the timer's refresh, or the refresh after an auto-switch, still lands.
         if refreshing { pendingPass = (pendingPass ?? false) || force; return }
-        refreshing = true
-        defer { refreshing = false }
         var force = force
+        defer { if refreshing { refreshing = false } }
         repeat {
             pendingPass = nil
             let due = Store.due(accounts, force: force)
+            guard !due.isEmpty else {
+                force = pendingPass ?? false
+                continue
+            }
+            if !refreshing { refreshing = true }
             Log.line("refresh start accounts=\(due.count)/\(accounts.count)")
             let forced = force
             await withTaskGroup(of: Void.self) { group in
@@ -213,9 +245,14 @@ final class Store {
         let seenLowQuota = defaults.stringArray(forKey: Alerts.lowQuotaKey) ?? []
         let dueTokenMax = Alerts.tokenMax(accounts, seen: seenTokenMax)
         let dueLowQuota = Alerts.lowQuota(accounts, seen: seenLowQuota)
-        (dueTokenMax + dueLowQuota).forEach(Notifier.post)
-        defaults.set(Alerts.remember(seenTokenMax, sent: dueTokenMax), forKey: Alerts.tokenMaxKey)
-        defaults.set(Alerts.remember(seenLowQuota, sent: dueLowQuota), forKey: Alerts.lowQuotaKey)
+        if !dueTokenMax.isEmpty {
+            dueTokenMax.forEach(Notifier.post)
+            defaults.set(Alerts.remember(seenTokenMax, sent: dueTokenMax), forKey: Alerts.tokenMaxKey)
+        }
+        if !dueLowQuota.isEmpty {
+            dueLowQuota.forEach(Notifier.post)
+            defaults.set(Alerts.remember(seenLowQuota, sent: dueLowQuota), forKey: Alerts.lowQuotaKey)
+        }
     }
 
     func refresh(_ id: String, force: Bool = false) async {

@@ -45,8 +45,11 @@ struct VibeJuiceApp: App {
 /// MenuBarExtra labels only draw text and images, so everything is baked into one image.
 struct MenuBarLabel: View {
     var store: Store
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        // Trigger a re-render on system Light/Dark switches even when `store.accounts` is unchanged.
+        let _ = colorScheme
         // One glass; inside it one colored band per provider with an active account, filled
         // to that account's headroom. So the cup says both how much and whose.
         let levels: [(Provider, Double)] = Provider.allCases.compactMap { p in

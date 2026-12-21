@@ -64,7 +64,7 @@ struct PendingRestart: Sendable {
     let sessions: [RunningSession]
 }
 
-struct QuotaWindow: Identifiable {
+struct QuotaWindow: Identifiable, Equatable {
     let id: String
     let label: String
     let usedPercent: Double
@@ -95,7 +95,7 @@ struct TokenMaxNudge {
     var key: String { "\(window.id)|\(Int(window.resetsAt?.timeIntervalSince1970 ?? 0))" }
 }
 
-enum AccountStatus {
+enum AccountStatus: Equatable {
     case loading
     case ok([QuotaWindow])
     case expired
@@ -114,7 +114,7 @@ enum AccountStatus {
 
 /// One saved login. `payload` is the provider's own credential blob, stored in the app's
 /// Keychain vault and copied into the main login slot when the account is activated.
-struct Account: Identifiable {
+struct Account: Identifiable, Equatable {
     let provider: Provider
     let email: String
     var payload: Data
