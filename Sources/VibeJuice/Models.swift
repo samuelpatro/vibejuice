@@ -23,6 +23,8 @@ enum Provider: String, CaseIterable, Identifiable, Codable {
     /// the signed-in login holds, asks which to use and claims it (Claude Code 2.1.322). The
     /// usage endpoint lists those resets only to Claude Code, so the app hands over to it.
     var limitResetCommand: String? { self == .claude ? "claude /limit-reset" : nil }
+    /// Whether VibeJuice can ask the CLI to renew an expired token automatically.
+    var canRenewToken: Bool { self == .claude }
     /// Reopens the most recent session in the current folder after a restart.
     var resumeCommand: String {
         switch self { case .claude: "claude --continue"; case .codex: "codex resume --last"; case .grok: "grok --continue" }
@@ -125,6 +127,10 @@ struct Account: Identifiable {
     var rateLimitedUntil: Date?
     /// 429s in a row, so each one backs off longer.
     var rateLimitStrikes = 0
+    /// Server/payload error or failed renewal cooldown: automatic passes leave the account alone until then.
+    var errorBackoffUntil: Date?
+    /// Consecutive non-429 server/payload errors, so each one backs off longer.
+    var errorStrikes = 0
     var isActive = false
 
     static func id(_ provider: Provider, _ email: String) -> String { "\(provider.rawValue):\(email.lowercased())" }

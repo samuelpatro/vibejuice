@@ -189,6 +189,76 @@ private func acct(_ p: Provider, _ email: String, used: Double? = nil, active: B
         #expect(Store.rateLimitBackoff(strikes: 1, retryAfter: 30) == 600)
         #expect(Store.rateLimitBackoff(strikes: 1, retryAfter: 1e9) == 6 * 3600)
     }
+
+    @Test func deadExpiredAndRenewingAccountsAreSkippedAutomatically() {
+        var signedOut = acct(.claude, "dead", active: true)
+        signedOut.status = .signedOut
+        var renewing = acct(.claude, "renewing", active: true)
+        renewing.status = .renewing
+        var expiredCodex = acct(.codex, "exp-codex", active: true)
+        expiredCodex.status = .expired
+        var expiredGrok = acct(.grok, "exp-grok", active: true)
+        expiredGrok.status = .expired
+        var expiredClaude = acct(.claude, "exp-claude", active: true)
+        expiredClaude.status = .expired
+        var backedOff = acct(.claude, "err-backoff", active: true)
+        backedOff.status = .error("HTTP 503")
+        backedOff.errorBackoffUntil = now.addingTimeInterval(300)
+
+        let all = [signedOut, renewing, expiredCodex, expiredGrok, expiredClaude, backedOff]
+        // Only renewable expired Claude without an active backoff is due automatically.
+        #expect(Store.due(all, force: false, now: now).map(\.email) == ["exp-claude"])
+        // Manual refresh still includes every account.
+        #expect(Store.due(all, force: true, now: now).count == 6)
+        // Once errorBackoffUntil passes, the errored account is due again.
+        #expect(Store.due([backedOff], force: false, now: now.addingTimeInterval(301)).count == 1)
+    }
+
+    @Test func serverErrorBackoffDoublesUpToOneHour() {
+        #expect(Store.errorBackoff(strikes: 1) == 300)
+        #expect(Store.errorBackoff(strikes: 2) == 600)
+        #expect(Store.errorBackoff(strikes: 3) == 1200)
+        #expect(Store.errorBackoff(strikes: 10) == 3600)
+    }
+
+    @Test func mergeAccountResetsStaleStateWhenPayloadChanges() {
+        let oldPayload = Data("{\"claudeAiOauth\":{\"accessToken\":\"old\",\"subscriptionType\":\"pro\"}}".utf8)
+        let newPayload = Data("{\"claudeAiOauth\":{\"accessToken\":\"new\",\"subscriptionType\":\"max\",\"rateLimitTier\":\"default_claude_max_20x\"}}".utf8)
+
+        var existing = Account(provider: .claude, email: "a@b.c", payload: oldPayload)
+        existing.status = .signedOut
+        existing.plan = "Pro"
+        existing.updatedAt = now
+        existing.rateLimitedUntil = now.addingTimeInterval(3600)
+        existing.rateLimitStrikes = 3
+        existing.errorBackoffUntil = now.addingTimeInterval(600)
+        existing.errorStrikes = 2
+
+        // Same payload preserves existing state.
+        let same = Store.mergeAccount(existing: existing, entry: Logins.Entry(provider: .claude, email: "a@b.c", payload: oldPayload), isActive: true)
+        if case .signedOut = same.status {} else { Issue.record("unchanged payload should keep status") }
+        #expect(same.rateLimitedUntil == existing.rateLimitedUntil)
+        #expect(same.errorBackoffUntil == existing.errorBackoffUntil)
+        #expect(same.isActive)
+
+        // New payload clears stale failure/backoff state and refreshes plan.
+        let rotated = Store.mergeAccount(existing: existing, entry: Logins.Entry(provider: .claude, email: "a@b.c", payload: newPayload), isActive: true)
+        if case .loading = rotated.status {} else { Issue.record("new payload should reset signedOut to loading") }
+        #expect(rotated.updatedAt == nil)
+        #expect(rotated.rateLimitedUntil == nil)
+        #expect(rotated.rateLimitStrikes == 0)
+        #expect(rotated.errorBackoffUntil == nil)
+        #expect(rotated.errorStrikes == 0)
+        #expect(rotated.plan == "Max 20x")
+
+        // Rotating a healthy account's token keeps good meters visible while clearing updatedAt so it refreshes.
+        var healthy = Account(provider: .claude, email: "a@b.c", payload: oldPayload)
+        healthy.status = .ok([QuotaWindow(id: "session", label: "Session", usedPercent: 20, resetsAt: nil, secondary: false)])
+        healthy.updatedAt = now
+        let rotatedHealthy = Store.mergeAccount(existing: healthy, entry: Logins.Entry(provider: .claude, email: "a@b.c", payload: newPayload), isActive: true)
+        if case .ok(let w) = rotatedHealthy.status { #expect(w.count == 1) } else { Issue.record("healthy meters should stay visible") }
+        #expect(rotatedHealthy.updatedAt == nil)
+    }
 }
 
 @Suite struct WindowLengthTests {
