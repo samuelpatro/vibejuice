@@ -26,17 +26,39 @@ enum Shell {
         p.standardError = err
         let inPipe = input.map { _ in Pipe() }
         p.standardInput = inPipe ?? FileHandle.nullDevice
-        let outBuf = Buffer(), errBuf = Buffer()
-        out.fileHandleForReading.readabilityHandler = { h in let d = h.availableData; d.isEmpty ? (h.readabilityHandler = nil) : outBuf.append(d) }
-        err.fileHandleForReading.readabilityHandler = { h in let d = h.availableData; d.isEmpty ? (h.readabilityHandler = nil) : errBuf.append(d) }
         let done = DispatchSemaphore(value: 0)
         p.terminationHandler = { _ in done.signal() }
         do { try p.run() } catch {
+            try? out.fileHandleForReading.close()
+            try? out.fileHandleForWriting.close()
+            try? err.fileHandleForReading.close()
+            try? err.fileHandleForWriting.close()
+            try? inPipe?.fileHandleForReading.close()
+            try? inPipe?.fileHandleForWriting.close()
             return Result(status: -1, stdout: Data(), stderr: Data(error.localizedDescription.utf8), timedOut: false)
         }
+        // Drain each pipe on a single dedicated reader task started only after launch succeeds:
+        // avoids the readabilityHandler + readDataToEndOfFile race and handler leaks on error.
+        let outReader = PipeReader(out.fileHandleForReading)
+        let errReader = PipeReader(err.fileHandleForReading)
+        let drainGroup = DispatchGroup()
+        let readQueue = DispatchQueue.global(qos: .userInitiated)
+        drainGroup.enter()
+        readQueue.async {
+            outReader.drain()
+            drainGroup.leave()
+        }
+        drainGroup.enter()
+        readQueue.async {
+            errReader.drain()
+            drainGroup.leave()
+        }
         if let inPipe, let input {
-            inPipe.fileHandleForWriting.write(input)
-            try? inPipe.fileHandleForWriting.close()
+            let writer = inPipe.fileHandleForWriting
+            _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+            // write(contentsOf:) throws a Swift error on EPIPE instead of raising an ObjC NSException.
+            try? writer.write(contentsOf: input)
+            try? writer.close()
         }
         var timedOut = false
         if let timeout, done.wait(timeout: .now() + timeout) == .timedOut {
@@ -45,12 +67,12 @@ enum Shell {
             if done.wait(timeout: .now() + 5) == .timedOut { kill(p.processIdentifier, SIGKILL) }
         }
         p.waitUntilExit()
-        // Whatever is still buffered in the pipes after exit.
-        outBuf.append(out.fileHandleForReading.readDataToEndOfFile())
-        errBuf.append(err.fileHandleForReading.readDataToEndOfFile())
-        out.fileHandleForReading.readabilityHandler = nil
-        err.fileHandleForReading.readabilityHandler = nil
-        return Result(status: p.terminationStatus, stdout: outBuf.data, stderr: errBuf.data, timedOut: timedOut)
+        if timedOut {
+            _ = drainGroup.wait(timeout: .now() + 2)
+        } else {
+            drainGroup.wait()
+        }
+        return Result(status: p.terminationStatus, stdout: outReader.data, stderr: errReader.data, timedOut: timedOut)
     }
 
     /// Fire and forget, for GUI apps and terminal launchers whose lifetime is not ours.
@@ -61,10 +83,25 @@ enum Shell {
         try p.run()
     }
 
-    private final class Buffer: @unchecked Sendable {
+    private final class PipeReader: @unchecked Sendable {
+        private let handle: FileHandle
         private let lock = NSLock()
         private var bytes = Data()
-        func append(_ d: Data) { guard !d.isEmpty else { return }; lock.lock(); bytes.append(d); lock.unlock() }
-        var data: Data { lock.lock(); defer { lock.unlock() }; return bytes }
+
+        init(_ handle: FileHandle) { self.handle = handle }
+
+        func drain() {
+            defer { try? handle.close() }
+            let d = (try? handle.readToEnd()) ?? Data()
+            lock.lock()
+            bytes = d
+            lock.unlock()
+        }
+
+        var data: Data {
+            lock.lock()
+            defer { lock.unlock() }
+            return bytes
+        }
     }
 }
