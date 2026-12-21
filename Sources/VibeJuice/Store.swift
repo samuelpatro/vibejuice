@@ -92,17 +92,39 @@ final class Store {
         let scan = await Logins.scan()
         var next: [Account] = []
         for entry in scan.vault {
-            var a = accounts.first { $0.id == Account.id(entry.provider, entry.email) }
-                ?? Account(provider: entry.provider, email: entry.email, payload: entry.payload)
-            a.payload = entry.payload
-            a.isActive = scan.active[entry.provider] == entry.email.lowercased()
-            if a.plan == nil { a.plan = Logins.planLabel(entry.provider, entry.payload) }
-            if entry.provider == .codex { a.renewsAt = CodexCredentials(payload: entry.payload)?.renewsAt }
-            next.append(a)
+            let id = Account.id(entry.provider, entry.email)
+            let existing = accounts.first { $0.id == id }
+            let isActive = scan.active[entry.provider] == entry.email.lowercased()
+            next.append(Store.mergeAccount(existing: existing, entry: entry, isActive: isActive))
         }
         accounts = next
         installed = scan.installed
         Log.line("reload done accounts=\(next.count) active=\(scan.active.count) installed=\(scan.installed.map(\.rawValue).sorted())")
+    }
+
+    /// Merges a scanned vault entry into its existing account (if any). When the credential
+    /// payload changed (fresh sign-in or token rotation), stale error/expiry/backoff state is
+    /// cleared so the new credentials are fetched on the next pass.
+    nonisolated static func mergeAccount(existing: Account?, entry: Logins.Entry, isActive: Bool) -> Account {
+        let payloadChanged = existing.map { $0.payload != entry.payload } ?? true
+        var a = existing ?? Account(provider: entry.provider, email: entry.email, payload: entry.payload)
+        a.isActive = isActive
+        if payloadChanged {
+            a.payload = entry.payload
+            if existing != nil {
+                if case .ok = a.status {} else { a.status = .loading }
+                a.updatedAt = nil
+                a.rateLimitedUntil = nil
+                a.rateLimitStrikes = 0
+                a.errorBackoffUntil = nil
+                a.errorStrikes = 0
+            }
+            if let label = Logins.planLabel(entry.provider, entry.payload) { a.plan = label }
+            if entry.provider == .codex { a.renewsAt = CodexCredentials(payload: entry.payload)?.renewsAt }
+        } else if a.plan == nil {
+            a.plan = Logins.planLabel(entry.provider, entry.payload)
+        }
+        return a
     }
 
     /// Refreshes every account. A call while one is already running is skipped, and `refreshing`
@@ -119,8 +141,9 @@ final class Store {
             pendingPass = nil
             let due = Store.due(accounts, force: force)
             Log.line("refresh start accounts=\(due.count)/\(accounts.count)")
+            let forced = force
             await withTaskGroup(of: Void.self) { group in
-                for a in due { group.addTask { await self.refresh(a.id) } }
+                for a in due { group.addTask { await self.refresh(a.id, force: forced) } }
             }
             lastRefresh = Date()
             Log.line("refresh done")
@@ -133,11 +156,19 @@ final class Store {
     @ObservationIgnored private var pendingPass: Bool?
 
     /// Accounts a pass fetches. A forced pass takes all of them; an automatic one skips accounts
-    /// backing off a 429 and those fetched more recently than their refresh age.
+    /// that cannot make progress without a new login (`.signedOut`, `.renewing`, non-renewable
+    /// `.expired`), those backing off a 429 or repeated server errors, and those fetched more
+    /// recently than their refresh age.
     nonisolated static func due(_ accounts: [Account], force: Bool, now: Date = Date()) -> [Account] {
         if force { return accounts }
         return accounts.filter { a in
+            switch a.status {
+            case .signedOut, .renewing: return false
+            case .expired where !a.provider.canRenewToken: return false
+            default: break
+            }
             if let until = a.rateLimitedUntil, until > now { return false }
+            if let until = a.errorBackoffUntil, until > now { return false }
             let age = a.updatedAt.map { now.timeIntervalSince($0) } ?? .infinity
             return age >= (a.isActive ? activeRefreshAge : inactiveRefreshAge)
         }
@@ -149,6 +180,13 @@ final class Store {
     nonisolated static func rateLimitBackoff(strikes: Int, retryAfter: TimeInterval?) -> TimeInterval {
         let doubling = min(600 * pow(2, Double(max(0, strikes - 1))), 7200)
         return max(doubling, min(retryAfter ?? 0, 6 * 3600))
+    }
+
+    /// How long automatic passes back off after `strikes` consecutive server/payload errors:
+    /// 5 minutes doubling up to 1 hour. Network errors are not backed off so offline recovery
+    /// happens on the next pass.
+    nonisolated static func errorBackoff(strikes: Int) -> TimeInterval {
+        min(300 * pow(2, Double(max(0, strikes - 1))), 3600)
     }
 
     /// Posts the notifications that are due and records them so each goes out once.
@@ -163,7 +201,7 @@ final class Store {
         defaults.set(Alerts.remember(seenLowQuota, sent: dueLowQuota), forKey: Alerts.lowQuotaKey)
     }
 
-    func refresh(_ id: String) async {
+    func refresh(_ id: String, force: Bool = false) async {
         guard let idx = accounts.firstIndex(where: { $0.id == id }) else { return }
         let account = accounts[idx]
         let result: Result<UsageResult, Error>
@@ -171,7 +209,12 @@ final class Store {
         case .claude:
             guard let creds = ClaudeCredentials(payload: account.payload) else { update(id) { $0.status = .signedOut }; return }
             if deadSessions[id] == account.payload { update(id) { $0.status = .signedOut }; return }
-            if let exp = creds.expiresAt, exp < Date() { update(id) { $0.plan = creds.planLabel }; renewToken(account); return }
+            let alreadyExpired: Bool = if case .expired = account.status { true } else { false }
+            if (creds.expiresAt.map { $0 < Date() } ?? false) || (!force && alreadyExpired) {
+                update(id) { $0.plan = creds.planLabel }
+                renewToken(account)
+                return
+            }
             do { result = .success(try await UsageClient.claude(creds)) } catch { result = .failure(error) }
         case .codex:
             guard let creds = CodexCredentials(payload: account.payload) else { update(id) { $0.status = .signedOut }; return }
@@ -192,9 +235,15 @@ final class Store {
                 a.updatedAt = Date()
                 a.rateLimitedUntil = nil
                 a.rateLimitStrikes = 0
+                a.errorBackoffUntil = nil
+                a.errorStrikes = 0
             case .failure(let e):
                 Log.line("refresh \(a.provider.rawValue) failed: \(Log.describe(e))")
-                if case UsageError.unauthorized = e { a.status = .expired }
+                if case UsageError.unauthorized = e {
+                    a.status = .expired
+                    a.errorBackoffUntil = nil
+                    a.errorStrikes = 0
+                }
                 else if case UsageError.rateLimited(let retryAfter) = e {
                     // Keep the last good meters, they are still true, and back off: asking again
                     // on the next pass only earns another 429.
@@ -204,7 +253,18 @@ final class Store {
                     Log.line("refresh \(a.provider.rawValue) backs off \(Int(wait))s")
                     if case .ok = a.status {} else { a.status = .error("Rate limited, retrying later") }
                 }
-                else if case UsageError.http(let code, _) = e { a.status = .error("HTTP \(code)") }
+                else if case UsageError.http(let code, _) = e {
+                    a.errorStrikes += 1
+                    let wait = Store.errorBackoff(strikes: a.errorStrikes)
+                    a.errorBackoffUntil = Date().addingTimeInterval(wait)
+                    a.status = .error("HTTP \(code)")
+                }
+                else if case UsageError.badPayload = e {
+                    a.errorStrikes += 1
+                    let wait = Store.errorBackoff(strikes: a.errorStrikes)
+                    a.errorBackoffUntil = Date().addingTimeInterval(wait)
+                    a.status = .error("Request failed")
+                }
                 else { a.status = .error((e as? URLError)?.localizedDescription ?? "Request failed") }
             }
         }
@@ -227,7 +287,8 @@ final class Store {
         let id = account.id
         guard account.provider == .claude, !renewing.contains(id) else { return }
         guard force || renewAttempts[id].map({ Date().timeIntervalSince($0) > 3600 }) ?? true else {
-            update(id) { $0.status = .expired }
+            let until = renewAttempts[id]?.addingTimeInterval(3600)
+            update(id) { $0.status = .expired; $0.errorBackoffUntil = until }
             return
         }
         renewing.insert(id)
@@ -245,17 +306,22 @@ final class Store {
                 // The CLI's own slot gets the renewed login too, so a stub it left after a failed
                 // refresh of its own is replaced and the next `claude` works again.
                 if active { try await Logins.activate(account.provider, payload: fresh) }
-                update(id) { $0.payload = fresh; $0.status = .loading }
+                update(id) {
+                    $0.payload = fresh
+                    $0.status = .loading
+                    $0.errorBackoffUntil = nil
+                    $0.errorStrikes = 0
+                }
                 await rescan()
                 await refresh(id)
             } catch TokenRefresh.Failure.sessionExpired {
                 Log.line("token refresh failed: session expired")
                 deadSessions[id] = payload
-                update(id) { $0.status = .signedOut }
+                update(id) { $0.status = .signedOut; $0.errorBackoffUntil = nil }
                 if force { show("\(account.displayName) needs a new sign-in. Its saved login can no longer be renewed.") }
             } catch {
                 Log.line("token refresh failed: \(Log.describe(error))")
-                update(id) { $0.status = .expired }
+                update(id) { $0.status = .expired; $0.errorBackoffUntil = Date().addingTimeInterval(3600) }
                 // Automatic attempts fail quietly; the row already says what is wrong.
                 if force { show("Couldn't refresh \(account.displayName): \(error.localizedDescription)") }
             }
